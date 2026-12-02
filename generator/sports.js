@@ -130,7 +130,8 @@ async function buildLeague(league, outDir, dataDir) {
     nav(p, league);
     const art = logos[team.id];
     const centered = (s) => ' '.repeat(Math.max(0, Math.floor((COLS - Array.from(s).length) / 2))) + s;
-    if (art) p.text(...art.map(l => ' '.repeat(20) + l), '');
+    // each logo is centred by its own width (they are shrunk to fit, so widths differ)
+    if (art) { const pad = ' '.repeat(Math.max(0, Math.floor((COLS - Math.max(...art.map(l => Array.from(l).length))) / 2))); p.text(...art.map(l => pad + l), ''); }
     p.text(centered(clean(team.displayName).toUpperCase()), centered(group + ', #' + rank), '').rule();
     const rows = [['RECORD', summary(entry, 'overall')], ['HOME', summary(entry, 'Home')], ['ROAD', summary(entry, 'Road')],
       ['LAST 10', summary(entry, 'Last Ten Games')], ['STREAK', stat(entry, 'streak')]];
