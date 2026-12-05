@@ -61,7 +61,7 @@ async function crawl(start) {
     const html = await getPage(url);
     await new Promise(r => setTimeout(r, 250));
     if (!html || !isBuilderPage(html)) continue;
-    pages.push({ url, title: titleOf(html) || url, text: pageText(html).slice(0, MAX_TEXT), about: descriptionOf(html) });
+    pages.push({ url, title: titleOf(html) || url, text: pageText(html).slice(0, MAX_TEXT), about: descriptionOf(html), games: gameFiles(html, url) });
     for (const m of html.matchAll(/<a\s[^>]*href=["']([^"'#]+)/gi)) {
       let next;
       try { next = new URL(m[1].replace(/&amp;/g, '&'), url); } catch (e) { continue; }
@@ -73,6 +73,31 @@ async function crawl(start) {
     }
   }
   return pages;
+}
+
+// Games made with Terminal Web Studio sit on Builder pages as media/<name>.twgame files.
+// Only the file's title, number of players and small picture are kept, for the Game Directory.
+const MAX_GAMES = 6;
+function gameFiles(html, pageUrl) {
+  const out = [];
+  for (const m of html.matchAll(/<meta\s+name=["']twb-media["']\s+content=["']\d{1,4},\d{1,3},\d{1,3},\d{1,3},game,(media\/[A-Za-z0-9._-]{1,80}\.twgame)["']/gi)) {
+    try { const u = new URL(m[1], pageUrl); if (u.origin === new URL(pageUrl).origin) out.push(u.href); } catch (e) { /* bad address */ }
+  }
+  return [...new Set(out)].slice(0, MAX_GAMES);
+}
+async function gameInfo(fileUrl, pageUrl) {
+  try {
+    const res = await fetch(fileUrl, { headers: { 'User-Agent': 'TerminalWebSites/1.0' }, redirect: 'follow', signal: AbortSignal.timeout(15000) });
+    if (!res.ok) return null;
+    const text = await res.text();
+    if (text.length > 4 * 1024 * 1024) return null;
+    const d = JSON.parse(text);
+    if (!d || d.app !== 'Terminal Web game' || !Array.isArray(d.scenes)) return null;
+    const title = clean(String(d.title || 'Game')).slice(0, 40) || 'Game';
+    const l = d.logoPic;
+    const logo = l && Number.isInteger(l.w) && Number.isInteger(l.h) && l.w > 0 && l.h > 0 && l.w <= 128 && l.h <= 128 && /^[A-Za-z0-9+/=]{1,12000}$/.test(String(l.data)) ? { w: l.w, h: l.h, data: l.data } : null;
+    return { title, page: pageUrl, file: fileUrl, players: d.players === 2 ? 2 : 1, logo };
+  } catch (e) { return null; }
 }
 
 const LIST_FILE = path.join(__dirname, '..', 'directory', 'sites.json');
@@ -123,7 +148,9 @@ async function buildDirectory(outDir, dataDir) {
     const pages = await crawl(s.url);
     // a site that is down today keeps yesterday's pages; one that is gone for a week drops out
     if (!pages.length && old && Date.now() - old.lastSeen < 7 * 24 * 60 * 60 * 1000) { fresh[s.url] = { ...old, checked: Date.now() }; continue; }
-    fresh[s.url] = { checked: Date.now(), lastSeen: pages.length ? Date.now() : (old && old.lastSeen) || 0, pages };
+    const games = [];
+    for (const p of pages) for (const f of p.games || []) { if (games.length >= MAX_GAMES) break; const g = await gameInfo(f, p.url); if (g) games.push(g); }
+    fresh[s.url] = { checked: Date.now(), lastSeen: pages.length ? Date.now() : (old && old.lastSeen) || 0, pages, games };
   }
   fs.mkdirSync(dataDir, { recursive: true });
   const before = JSON.stringify(cache), after = JSON.stringify(fresh);
@@ -135,7 +162,7 @@ async function buildDirectory(outDir, dataDir) {
   for (const s of list.sites) {
     if (s.held || s.trusted) continue;   // trusted: our own sites, e.g. T-News reports real news
     const pages = (fresh[s.url] || {}).pages || [];
-    const hits = siteHits(pages).filter(h => !(s.approvedTerms || []).includes(h.term));
+    const hits = siteHits(pages.concat(((fresh[s.url] || {}).games || []).map(g => ({ title: g.title, about: '', text: '' })))).filter(h => !(s.approvedTerms || []).includes(h.term));
     if (!hits.length) continue;
     s.held = { reason: describe(hits), since: new Date().toISOString().slice(0, 10), by: 'daily check' };
     newHolds.push({ url: s.url, reason: s.held.reason });
@@ -153,9 +180,12 @@ async function buildDirectory(outDir, dataDir) {
     return { url: s.url, title: cut(first.title, 70), about: cut(first.about || first.text, 200), added: s.added, pages: pages.map(p => ({ url: p.url, title: cut(p.title, 90), text: p.text })) };
   }).filter(Boolean).sort((a, b) => a.title.localeCompare(b.title, 'en', { sensitivity: 'base' }));
 
+  // the Game Directory: every game on a listed site that is not on hold
+  const games = list.sites.filter(s => !s.held).flatMap(s => ((fresh[s.url] || {}).games || []).map(g => ({ ...g, site: s.url })))
+    .sort((a, b) => a.title.localeCompare(b.title, 'en', { sensitivity: 'base' })).slice(0, 300);
   const dir = path.join(outDir, 'directory');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({ updated: new Date().toISOString(), submit: SUBMIT_FORM, sites }));
+  fs.writeFileSync(path.join(dir, 'index.json'), JSON.stringify({ updated: new Date().toISOString(), submit: SUBMIT_FORM, sites, games }));
 
   // the same list as a page, for any browser
   const page = new Page('directory/index.html', 'Terminal Directory');
@@ -176,7 +206,7 @@ async function buildDirectory(outDir, dataDir) {
   if (!sites.length) page.text('No sites yet. Be the first to add one.').blank();
   page.rule().text('Updated ' + stamp() + '.');
   page.write(outDir);
-  return { sites: sites.length };
+  return { sites: sites.length, games: games.length };
 }
 
-module.exports = { buildDirectory, siteAddress, sameSite, isBuilderPage, getPage, crawl, siteHits, SUBMIT_FORM, RULES_URL, LIST_FILE };
+module.exports = { buildDirectory, siteAddress, sameSite, isBuilderPage, getPage, crawl, siteHits, gameFiles, gameInfo, SUBMIT_FORM, RULES_URL, LIST_FILE };
